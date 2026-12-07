@@ -17,6 +17,24 @@ class SearchSpec extends BaseSpec {
             status(response) must equalTo(OK)
         }
 
+        "return success response for search API with cdata" in {
+            val controller = app.injector.instanceOf[controllers.SearchController]
+            val json: JsValue = Json.parse("""{"request": {"filters": {"objectType": ["Content"]}, "cdata": {"id": "session-1", "type": "global-search"}}}""")
+            val fakeRequest = FakeRequest("POST", "/v3/search").withJsonBody(json).withHeaders(FakeHeaders())
+            val response = controller.search()(fakeRequest)
+            isOK(response)
+            status(response) must equalTo(OK)
+        }
+
+        "return success response for searchV4 API with cdata" in {
+            val controller = app.injector.instanceOf[controllers.SearchController]
+            val json: JsValue = Json.parse("""{"request": {"filters": {"objectType": ["Event"]}, "cdata": [{"id": "session-1", "type": "global-search"}]}}""")
+            val fakeRequest = FakeRequest("POST", "/v4/search").withJsonBody(json).withHeaders(FakeHeaders())
+            val response = controller.searchV4()(fakeRequest)
+            isOK(response)
+            status(response) must equalTo(OK)
+        }
+
         "return client error response for search API if visibility is 'Private'" in {
             val controller = app.injector.instanceOf[controllers.SearchController]
             val json: JsValue = Json.parse("""{"request": {"filters": {"visibility": ["Private"]}}}""")

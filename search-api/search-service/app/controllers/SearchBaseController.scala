@@ -6,6 +6,7 @@ import org.apache.commons.lang3.StringUtils
 import org.sunbird.common.dto.{RequestParams, Response, ResponseHandler}
 import org.sunbird.common.exception.ResponseCode
 import org.sunbird.common.{DateUtils, JsonUtils, Platform}
+import org.sunbird.search.util.SearchConstants
 import org.sunbird.telemetry.TelemetryParams
 import play.api.mvc._
 
@@ -108,6 +109,25 @@ abstract class SearchBaseController(protected val cc: ControllerComponents)(impl
             request.setVer(API_VERSION)
         }
         request
+    }
+
+    // Moves telemetry cdata from the request body to the context, keeping it out of the search query and cache key.
+    // Accepts a single {id, type} object or a list of them; entries without both id and type are dropped.
+    def setCdataContext(searchRequest: org.sunbird.common.dto.Request): Unit = {
+        val entries: List[Any] = searchRequest.getRequest.remove(SearchConstants.cdata) match {
+            case list: java.util.List[_] => list.toList
+            case map: java.util.Map[_, _] => List(map)
+            case _ => List()
+        }
+        val cdata: java.util.List[java.util.Map[String, Object]] = entries
+          .collect { case entry: java.util.Map[_, _] => (entry.get("id"), entry.get("type")) }
+          .collect { case (id: String, cdataType: String) if StringUtils.isNotBlank(id) && StringUtils.isNotBlank(cdataType) =>
+              val item: java.util.Map[String, Object] = new java.util.HashMap[String, Object]()
+              item.put("id", id)
+              item.put("type", cdataType)
+              item
+          }
+        if (!cdata.isEmpty) searchRequest.getContext.put(SearchConstants.cdata, cdata)
     }
 
     protected def setHeaderContext(searchRequest: org.sunbird.common.dto.Request)(implicit playRequest: play.api.mvc.Request[AnyContent]) : Unit = {
