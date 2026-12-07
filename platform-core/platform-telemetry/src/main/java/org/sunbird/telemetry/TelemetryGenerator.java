@@ -157,8 +157,9 @@ public class TelemetryGenerator {
         edata.put("sort", sort);
         edata.put("size", size);
         edata.put("topn", topN);
-        if (null != cData && !cData.isEmpty())
+        if (null != cData && !cData.isEmpty()) {
             eventContext.setCdata(cData);
+        }
         Telemetry telemetry = new Telemetry("SEARCH", actor, eventContext, edata);
 		if (null != context.get("objectId") && null != context.get("objectType")) {
 			Target object = new Target(context.get("objectId"), context.get("objectType"));

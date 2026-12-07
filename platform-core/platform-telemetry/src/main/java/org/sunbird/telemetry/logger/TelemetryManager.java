@@ -196,8 +196,9 @@ public class TelemetryManager {
 				reqContext.put("objectId", (String) context.get("objectId"));
 				reqContext.put("objectType", (String) context.get("objectType"));
 			}
-			if (context.get("cdata") instanceof List)
+			if (context.get("cdata") instanceof List) {
 				cdata = (List<Map<String, Object>>) context.get("cdata");
+			}
 		}
 
 		String event = TelemetryGenerator.search(reqContext, query, filters, sort, cdata, size, topN, type);
