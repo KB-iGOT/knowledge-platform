@@ -1,11 +1,15 @@
 package org.sunbird.telemetry.logger;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.Assert;
 import org.junit.Test;
 import org.sunbird.common.exception.MiddlewareException;
+import org.sunbird.telemetry.handler.Level;
+import org.sunbird.telemetry.handler.TelemetryHandler;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -47,6 +51,42 @@ public class TestTelemetryManager {
         Object sort = new Object();
         Object topN = new Object();
         TelemetryManager.search(context, "query", filters, sort, 1, topN, "type");
+    }
+
+    @Test
+    public void testSearchWithCdata() throws Exception {
+        Map<String, Object> cdataEntry = new HashMap<>();
+        cdataEntry.put("id", "session-1");
+        cdataEntry.put("type", "global-search-content");
+        List<Map<String, Object>> cdata = new ArrayList<>();
+        cdata.add(cdataEntry);
+        Map<String, Object> context = new HashMap<>();
+        context.put("cdata", cdata);
+
+        Field handlerField = TelemetryManager.class.getDeclaredField("telemetryHandler");
+        handlerField.setAccessible(true);
+        TelemetryHandler originalHandler = (TelemetryHandler) handlerField.get(null);
+        List<String> events = new ArrayList<>();
+        handlerField.set(null, new TelemetryHandler() {
+            @Override
+            public void send(String event, Level level) {
+                events.add(event);
+            }
+
+            @Override
+            public void send(String event, Level level, boolean telemetry) {
+                events.add(event);
+            }
+        });
+        try {
+            TelemetryManager.search(context, "query", new HashMap<>(), new HashMap<>(), 1, new ArrayList<>(), "content");
+        } finally {
+            handlerField.set(null, originalHandler);
+        }
+
+        Assert.assertEquals(1, events.size());
+        Map<String, Object> event = new ObjectMapper().readValue(events.get(0), Map.class);
+        Assert.assertEquals(cdata, ((Map<String, Object>) event.get("context")).get("cdata"));
     }
 
     @Test

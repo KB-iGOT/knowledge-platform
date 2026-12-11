@@ -176,4 +176,5 @@ public class SearchConstants {
     public static final String RESOURCE_TYPE_EXCLUDE_VALUES = "search.filter.resourceType.excludeValues";
     public static final String contentType = "contentType";
     public static final String EVENT = "Event";
+    public static final String cdata = "cdata";
 }

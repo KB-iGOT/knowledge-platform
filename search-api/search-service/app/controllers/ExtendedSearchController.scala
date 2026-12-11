@@ -57,6 +57,8 @@ class ExtendedSearchController @Inject()(@Named(ActorNames.SEARCH_ACTOR) searchA
         internalReq.getContext.put(SearchConstants.ORG, orgId)
         internalReq.getContext.put(SearchConstants.API_VERSION, SearchConstants.VERSION_V5)
 
+        setCdataContext(internalReq)
+
         val filters = internalReq.getRequest.getOrDefault(SearchConstants.filters, new java.util.HashMap()).asInstanceOf[java.util.Map[String, Object]]
         val visibilityObject = filters.getOrDefault("visibility","")
         var visibility:util.List[String] = null
