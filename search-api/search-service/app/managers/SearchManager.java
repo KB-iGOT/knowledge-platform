@@ -13,7 +13,6 @@ import org.apache.commons.collections.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.sunbird.common.Platform;
 import org.sunbird.common.dto.Request;
 import org.sunbird.common.dto.Response;
 import org.sunbird.common.dto.ResponseParams;
@@ -294,21 +293,11 @@ public class SearchManager {
         if (null == contentList || contentList.isEmpty()) {
             return new ArrayList<>();
         }
-        Integer topN = Platform.config.hasPath("telemetry.search.topn")
-                ? Platform.config.getInt("telemetry.search.topn") : 5;
         List<Map<String, Object>> list = new ArrayList<>();
-        if (topN < contentList.size()) {
-            for (int i = 0; i < topN; i++) {
-                Map<String, Object> m = new HashMap<>();
-                m.put("identifier", contentList.get(i).get("identifier"));
-                list.add(m);
-            }
-        } else {
-            for (int i = 0; i < contentList.size(); i++) {
-                Map<String, Object> m = new HashMap<>();
-                m.put("identifier", contentList.get(i).get("identifier"));
-                list.add(m);
-            }
+        for (Map<String, Object> content : contentList) {
+            Map<String, Object> m = new HashMap<>();
+            m.put("identifier", content.get("identifier"));
+            list.add(m);
         }
         return list;
     }
