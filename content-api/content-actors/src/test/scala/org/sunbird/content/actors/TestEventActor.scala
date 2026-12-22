@@ -189,6 +189,40 @@ class TestEventActor extends BaseSpec with MockFactory {
         assert("test_123".equals(response.get("versionKey")))
     }
 
+    it should "systemUpdate the event in the URL when the body has no identifier" in {
+        implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+        implicit val ss = mock[StorageService]
+        val graphDB = mock[GraphService]
+        (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+        val node = getDraftNode()
+        (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "do_1234", *, *).returns(Future(node)).atLeastOnce()
+        (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(getCategoryNode())).anyNumberOfTimes()
+        (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).onCall {
+            (_: String, updatedNode: Node, _: Request) =>
+                assert(updatedNode.getMetadata.get("name") == "Updated by system")
+                Future.successful(updatedNode)
+        }.anyNumberOfTimes()
+        val request = getContentRequest()
+        request.getContext.put("identifier", "do_1234")
+        request.put("name", "Updated by system")
+        request.setOperation("systemUpdate")
+        val response = callActor(request, Props(new EventActor()))
+        assert("successful".equals(response.getParams.getStatus))
+    }
+
+    it should "reject a systemUpdate whose body identifier does not match the URL, before graph access" in {
+        implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+        implicit val ss = mock[StorageService]
+        val request = getContentRequest()
+        request.getContext.put("identifier", "do_1234")
+        request.put("identifier", "do_other")
+        request.put("name", "Updated by system")
+        request.setOperation("systemUpdate")
+        val response = callActor(request, Props(new EventActor()))
+        assert(response.getResponseCode == ResponseCode.CLIENT_ERROR)
+        assert(response.getParams.getErrmsg == "identifier in the request body does not match the identifier in the URL.")
+    }
+
     private def getContentRequest(): Request = {
         val request = new Request()
         request.setContext(new util.HashMap[String, AnyRef]() {
