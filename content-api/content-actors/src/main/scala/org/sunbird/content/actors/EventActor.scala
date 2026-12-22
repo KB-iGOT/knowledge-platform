@@ -246,9 +246,13 @@ class EventActor @Inject()(implicit oec: OntologyEngineContext, ss: StorageServi
 
   override def systemUpdate(request: Request): Future[Response] = {
     validateCertificateRequired(request)
-    RedisCache.delete(request.get("identifier").asInstanceOf[String])
-    val identifier = request.get("identifier").asInstanceOf[String]
-    val updatedIdentifier = if (!identifier.endsWith(".img")) s"$identifier.img" else identifier
+    // The event to update is the one in the URL; an identifier in the body may only repeat it
+    val identifier = request.getContext.get("identifier").asInstanceOf[String]
+    val bodyIdentifier = request.get("identifier")
+    if (bodyIdentifier != null && !identifier.equals(bodyIdentifier.toString))
+      throw new ClientException("ERR_INVALID_REQUEST", "identifier in the request body does not match the identifier in the URL.")
+    request.put("identifier", identifier)
+    RedisCache.delete(identifier)
     DataNode.read(request).flatMap { node =>
       // Extract attributes to be updated from the request body
       val attributesToUpdate = request.getRequest.asInstanceOf[java.util.Map[String, AnyRef]]
