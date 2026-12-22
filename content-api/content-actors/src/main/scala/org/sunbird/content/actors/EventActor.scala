@@ -115,7 +115,7 @@ class EventActor @Inject()(implicit oec: OntologyEngineContext, ss: StorageServi
     val updatedIdentifier = if (!identifier.endsWith(".img")) s"$identifier.img" else identifier
     request.put("identifier", updatedIdentifier)
     // Check if the node exists
-    DataNode.read(request).flatMap { node =>
+    val published: Future[Response] = DataNode.read(request).flatMap { node =>
       // If the node exists, proceed with update and delete
       DataNode.updatev2(request, flag = true).flatMap { _ =>
         DataNode.delete(request)
@@ -133,6 +133,21 @@ class EventActor @Inject()(implicit oec: OntologyEngineContext, ss: StorageServi
         // If the node does not exist, directly call verifyStandaloneEventAndApply
         request.put("identifier", updatedIdentifier.replace(".img", ""))
         verifyStandaloneEventAndApply(super.update, request, true)
+    }
+    // The live event changes in every step above (merge of the image node, then the update), and
+    // the first delete runs before the update. Delete again once publish is done, so a read in
+    // between cannot leave the pre-publish event in Redis for the cache TTL.
+    published.map(response => {
+      deleteFromCache(identifier.replace(".img", ""))
+      response
+    })
+  }
+
+  private def deleteFromCache(identifier: String): Unit = {
+    try {
+      RedisCache.delete(identifier)
+    } catch {
+      case e: Exception => logger.error(s"Error deleting Redis cache entry for identifier: $identifier", e)
     }
   }
 
@@ -152,6 +167,8 @@ class EventActor @Inject()(implicit oec: OntologyEngineContext, ss: StorageServi
       if (StringUtils.isNotBlank(identifier)) {
         val redisKey = s"$identifier:user-event-enrolments"
         RedisCache.delete(redisKey)
+        // RetireManager deletes the event key before its write; delete again after it.
+        deleteFromCache(identifier.replace(".img", ""))
       }
     }
     Future.successful(response)
@@ -271,6 +288,9 @@ class EventActor @Inject()(implicit oec: OntologyEngineContext, ss: StorageServi
           ResponseHandler.ERROR(ResponseCode.SERVER_ERROR, "ERR_UPDATE_FAILED", ex.getMessage)
       }.map(response => {
         if (response.getResponseCode == ResponseCode.OK) {
+          // Deleted above before the read; delete again after the write, so a read in between
+          // cannot leave the old event in Redis for the cache TTL.
+          deleteFromCache(identifier.replace(".img", ""))
           ResponseHandler.OK
         } else {
           response

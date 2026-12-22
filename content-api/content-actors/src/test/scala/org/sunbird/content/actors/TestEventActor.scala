@@ -2,11 +2,13 @@ package org.sunbird.content.actors
 
 import akka.actor.Props
 import org.scalamock.scalatest.MockFactory
+import org.sunbird.cache.impl.RedisCache
 import org.sunbird.cloudstore.StorageService
 import org.sunbird.common.dto.Request
 import org.sunbird.common.exception.ResponseCode
 import org.sunbird.graph.dac.model.{Node, SearchCriteria}
 import org.sunbird.graph.{GraphService, OntologyEngineContext}
+import org.sunbird.kafka.client.KafkaClient
 import java.util
 
 import scala.collection.JavaConversions._
@@ -157,6 +159,72 @@ class TestEventActor extends BaseSpec with MockFactory {
         request.setOperation("retireContent")
         val response = callActor(request, Props(new EventActor()))
         assert("successful".equals(response.getParams.getStatus))
+    }
+
+    // A read between the cache delete and the write re-caches the old event; simulated by
+    // writing a stale value into Redis from inside the mocked write.
+    it should "leave no stale cache entry after 'systemUpdate'" in {
+        implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+        val graphDB = mock[GraphService]
+        (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+        (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).returns(Future(getDraftNode())).anyNumberOfTimes()
+        (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).onCall((_: String, _: Node, _: Request) => {
+            RedisCache.set("do_cache_sys", "stale-event")
+            Future(getDraftNode())
+        }).anyNumberOfTimes()
+        implicit val ss = mock[StorageService]
+        val request = getContentRequest()
+        request.getContext.put("identifier", "do_cache_sys")
+        request.getRequest.putAll(mapAsJavaMap(Map("identifier" -> "do_cache_sys", "name" -> "Updated by system")))
+        request.setOperation("systemUpdate")
+        val response = callActor(request, Props(new EventActor()))
+        assert(response.getResponseCode == ResponseCode.OK)
+        assert(RedisCache.get("do_cache_sys") == null || RedisCache.get("do_cache_sys").isEmpty)
+    }
+
+    it should "leave no stale cache entry after 'retireContent'" in {
+        implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+        val graphDB = mock[GraphService]
+        (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+        val node = getNode("Content", None)
+        (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).returns(Future(node)).anyNumberOfTimes()
+        (graphDB.updateNodes(_: String, _: util.List[String], _: util.HashMap[String, AnyRef])).expects(*, *, *).onCall((_: String, _: util.List[String], _: util.Map[String, AnyRef]) => {
+            RedisCache.set("do_cache_retire", "stale-event")
+            Future(new util.HashMap[String, Node])
+        })
+        implicit val ss = mock[StorageService]
+        val request = getContentRequest()
+        request.getContext.put("identifier", "do_cache_retire")
+        request.getRequest.putAll(mapAsJavaMap(Map("identifier" -> "do_cache_retire")))
+        request.getContext.put("objectType", "Content")
+        request.setOperation("retireContent")
+        val response = callActor(request, Props(new EventActor()))
+        assert("successful".equals(response.getParams.getStatus))
+        assert(RedisCache.get("do_cache_retire") == null || RedisCache.get("do_cache_retire").isEmpty)
+    }
+
+    it should "leave no stale cache entry after 'publishContent'" in {
+        implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+        val graphDB = mock[GraphService]
+        (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+        (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).returns(Future(getDraftNode())).anyNumberOfTimes()
+        (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).onCall((_: String, _: Node, _: Request) => {
+            RedisCache.set("do_cache_pub", "stale-event")
+            Future(getDraftNode())
+        }).anyNumberOfTimes()
+        val nodes: util.List[Node] = getCategoryNode()
+        (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(nodes)).anyNumberOfTimes()
+        val kfClient = mock[KafkaClient]
+        (oec.kafkaClient _).expects().returns(kfClient).anyNumberOfTimes()
+        (kfClient.send(_: String, _: String)).expects(*, *).returns(None).anyNumberOfTimes()
+        implicit val ss = mock[StorageService]
+        val request = getContentRequest()
+        request.getContext.put("identifier", "do_cache_pub")
+        request.getRequest.putAll(mapAsJavaMap(Map("identifier" -> "do_cache_pub", "versionKey" -> "test_321")))
+        request.setOperation("publishContent")
+        val response = callActor(request, Props(new EventActor()))
+        assert(response.getResponseCode == ResponseCode.OK)
+        assert(RedisCache.get("do_cache_pub") == null || RedisCache.get("do_cache_pub").isEmpty)
     }
 
     it should "return success response for 'updateContent'" in {
