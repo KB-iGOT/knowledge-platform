@@ -1323,11 +1323,20 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
     //Extract identifier and build cache key
     val identifier = request.getRequest.getOrDefault(ContentConstants.IDENTIFIER, "").asInstanceOf[String]
     val cacheKey = s"${ContentConstants.EXTENDED_READ_CONTENT_CACHE_KEY_PREFIX}$identifier"
-    //Check Redis cache for pre-computed enriched data
-    val cachedData = RedisCache.get(cacheKey)
+    //Check Redis cache for pre-computed enriched data. A Redis error is treated as a miss.
+    val cachedData = try RedisCache.get(cacheKey) catch {
+      case e: Exception =>
+        logger.error(s"[extendedRead] Redis read failed for $identifier, reading from the database", e)
+        null
+    }
     if (cachedData != null && cachedData.nonEmpty) {
       try {
         val cachedResponse = JsonUtils.deserialize(cachedData, classOf[Response])
+        // The organisation limit is stored with the cached copy and checked on every hit. An entry
+        // without it (written before this change) is rebuilt as on a miss.
+        val cachedOrgLimit = cachedResponse.getResult.remove(EXTENDED_READ_ORG_LIMIT_KEY)
+        if (null == cachedOrgLimit) throw new CachedEntryWithoutOrgLimit
+        validateOrgLimit(cachedOrgLimit, request)
         // Initialize params if null (required for BaseController.setResponseEnvelope)
         if (cachedResponse.getParams == null) {
           val params = new org.sunbird.common.dto.ResponseParams()
@@ -1344,17 +1353,26 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
           enrichBatchStats(cachedResponse, cachedContentKey)
         return Future.successful(cachedResponse)
       } catch {
+        case e: ClientException => return Future.failed(e)
+        case _: CachedEntryWithoutOrgLimit =>
         case e: Exception =>
           logger.warn(s"[extendedRead] Cache deserialization failed for $identifier", e)
       }
     }
-    request.getRequest.put(ContentConstants.FIELDS, contentEnrichmentFields)
+    // secureSettings is not in the configured field list, so read() never saw the organisation
+    // limit and never enforced it. Read it too; it is taken out of the response below.
+    val readFields = new util.ArrayList[String](contentEnrichmentFields)
+    val secureSettingsRequested = readFields.contains(SECURE_SETTINGS)
+    if (!secureSettingsRequested) readFields.add(SECURE_SETTINGS)
+    request.getRequest.put(ContentConstants.FIELDS, readFields)
     //Cache miss - perform standard content read
     read(request).flatMap { response =>
       //Extract content metadata from response
       val responseSchemaName: String = request.getContext.getOrDefault(ContentConstants.RESPONSE_SCHEMA_NAME, "").asInstanceOf[String]
       val contentKey = if (responseSchemaName.isEmpty) ContentConstants.CONTENT else responseSchemaName
       val contentMetadata = response.getResult.get(contentKey).asInstanceOf[util.Map[String, AnyRef]]
+      val orgLimit: util.List[String] = getOrgLimit(contentMetadata.get(SECURE_SETTINGS))
+      if (!secureSettingsRequested) contentMetadata.remove(SECURE_SETTINGS)
       //Get course category and check if enrichment is needed
       val courseCategory = contentMetadata.getOrDefault(ContentConstants.COURSE_CATEGORY, "").asInstanceOf[String]
       //Check if this course category should have children enrichment
@@ -1370,11 +1388,14 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
       //Cache the enriched response
       enrichmentFuture.map { enrichedResponse =>
         try {
+          enrichedResponse.getResult.put(EXTENDED_READ_ORG_LIMIT_KEY, orgLimit)
           val serializedResponse = JsonUtils.serialize(enrichedResponse)
           RedisCache.set(cacheKey, serializedResponse, extendedContentReadCacheTTL)
         } catch {
           case e: Exception =>
             logger.error(s"[extendedRead] Cache set failed for $identifier", e)
+        } finally {
+          enrichedResponse.getResult.remove(EXTENDED_READ_ORG_LIMIT_KEY)
         }
         if (StringUtils.equalsIgnoreCase(courseCategory, ContentConstants.BLENDED_PROGRAM))
           enrichBatchStats(enrichedResponse, contentKey)
@@ -1391,6 +1412,32 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
         logger.error(s"[extendedRead] Final recover for identifier=$identifier", e)
         throw e
     }
+  }
+
+  private val SECURE_SETTINGS = "secureSettings"
+  // Internal: stored in the cached copy only, never returned.
+  private val EXTENDED_READ_ORG_LIMIT_KEY = "_orgLimit"
+  private class CachedEntryWithoutOrgLimit extends Exception
+
+  private def getOrgLimit(secureSettings: AnyRef): util.List[String] = {
+    val settings: util.Map[String, AnyRef] = secureSettings match {
+      case s: String if StringUtils.isNotBlank(s) => JsonUtils.deserialize(s, classOf[java.util.Map[String, AnyRef]])
+      case m: util.Map[_, _] => m.asInstanceOf[util.Map[String, AnyRef]]
+      case _ => new util.HashMap[String, AnyRef]
+    }
+    settings.getOrDefault("organisation", new util.ArrayList[String]) match {
+      case orgs: util.List[_] => new util.ArrayList[String](orgs.asInstanceOf[util.List[String]])
+      case _ => new util.ArrayList[String]
+    }
+  }
+
+  private def validateOrgLimit(orgLimit: AnyRef, request: Request): Unit = {
+    val orgs = orgLimit match {
+      case l: util.List[_] => l.asInstanceOf[util.List[String]]
+      case _ => new util.ArrayList[String]
+    }
+    if (CollectionUtils.isNotEmpty(orgs) && !orgs.contains(request.getRequest.getOrDefault("x-user-channel-id", "").asInstanceOf[String]))
+      throw new ClientException("ERR_ACCESS_DENIED", "User is not allowed to read this content.")
   }
 
   /**
