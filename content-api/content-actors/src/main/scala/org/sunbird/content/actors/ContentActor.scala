@@ -147,29 +147,14 @@ class ContentActor @Inject() (implicit oec: OntologyEngineContext, ss: StorageSe
 		val fields: util.List[String] = JavaConverters.seqAsJavaListConverter(request.get("fields").asInstanceOf[String].split(",").filter(field => StringUtils.isNotBlank(field) && !StringUtils.equalsIgnoreCase(field, "null"))).asJava
 		request.getRequest.put("fields", fields)
 		DataNode.read(request).map(node => {
+			// Checked on the whole node, before serialize keeps only the requested fields: with
+			// ?fields=name the trimmed map had no visibility / secureSettings and both checks passed.
+			validateReadAccess(node.getMetadata, request)
 			val metadata: util.Map[String, AnyRef] = NodeUtil.serialize(node, fields, node.getObjectType.toLowerCase.replace("image", ""), request.getContext.get("version").asInstanceOf[String])
 			metadata.put("identifier", node.getIdentifier.replace(".img", ""))
-			if (StringUtils.equalsIgnoreCase(metadata.get("visibility").asInstanceOf[String],"Private")) {
-				throw new ClientException("ERR_ACCESS_DENIED", "content visibility is private, hence access denied")
-			}
-			var sa = metadata.get("secureSettings")
-			var securityAttribute : util.Map[String, AnyRef] = new util.HashMap[String, AnyRef]
-			if(sa.isInstanceOf[String]) {
-				securityAttribute = JsonUtils.deserialize(sa.asInstanceOf[String], classOf[java.util.Map[String, AnyRef]])
-				metadata.put("secureSettings", securityAttribute)
-			} else if (sa.isInstanceOf[util.Map[String, AnyRef]]) {
-				securityAttribute = metadata.getOrDefault("secureSettings", new util.HashMap[String, AnyRef]).asInstanceOf[util.Map[String, AnyRef]]
-			}
-			//var securityAttribute : util.Map[String, AnyRef] = metadata.getOrDefault("secureSettings", new util.HashMap[String, AnyRef]).asInstanceOf[util.Map[String, AnyRef]]
-			if (MapUtils.isNotEmpty(securityAttribute)) {
-				var orgList : util.ArrayList[String] = securityAttribute.getOrDefault("organisation", new util.ArrayList[String]).asInstanceOf[util.ArrayList[String]]
-				if (!CollectionUtils.isEmpty(orgList)) {
-					//Content should be read by unique org users only.
-					var userChannelId : String = request.getRequest.getOrDefault("x-user-channel-id", "").asInstanceOf[String]
-					if (!orgList.contains(userChannelId)) {
-						throw new ClientException("ERR_ACCESS_DENIED", "User is not allowed to read this content.")
-					}
-				}
+			metadata.get("secureSettings") match {
+				case secureSettings: String => metadata.put("secureSettings", JsonUtils.deserialize(secureSettings, classOf[java.util.Map[String, AnyRef]]))
+				case _ =>
 			}
 			val response: Response = ResponseHandler.OK
 			if (responseSchemaName.isEmpty) {
@@ -179,6 +164,24 @@ class ContentActor @Inject() (implicit oec: OntologyEngineContext, ss: StorageSe
 			}
 			response
 		})
+	}
+
+	private def validateReadAccess(nodeMetadata: util.Map[String, AnyRef], request: Request): Unit = {
+		if (StringUtils.equalsIgnoreCase(nodeMetadata.get("visibility").asInstanceOf[String], "Private")) {
+			throw new ClientException("ERR_ACCESS_DENIED", "content visibility is private, hence access denied")
+		}
+		val securityAttribute: util.Map[String, AnyRef] = nodeMetadata.get("secureSettings") match {
+			case secureSettings: String if StringUtils.isNotBlank(secureSettings) => JsonUtils.deserialize(secureSettings, classOf[java.util.Map[String, AnyRef]])
+			case secureSettings: util.Map[_, _] => secureSettings.asInstanceOf[util.Map[String, AnyRef]]
+			case _ => new util.HashMap[String, AnyRef]
+		}
+		if (MapUtils.isNotEmpty(securityAttribute)) {
+			val orgList = securityAttribute.getOrDefault("organisation", new util.ArrayList[String]).asInstanceOf[util.List[String]]
+			//Content should be read by unique org users only.
+			if (CollectionUtils.isNotEmpty(orgList) && !orgList.contains(request.getRequest.getOrDefault("x-user-channel-id", "").asInstanceOf[String])) {
+				throw new ClientException("ERR_ACCESS_DENIED", "User is not allowed to read this content.")
+			}
+		}
 	}
 
 	def privateRead(request: Request): Future[Response] = {

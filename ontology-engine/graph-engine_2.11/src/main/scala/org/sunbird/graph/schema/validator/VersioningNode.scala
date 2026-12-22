@@ -16,6 +16,7 @@ import org.sunbird.graph.schema.{DefinitionFactory, IDefinition}
 import org.sunbird.graph.service.operation.{NodeAsyncOperations, SearchAsyncOperations}
 import org.sunbird.graph.utils.{NodeUtil, ScalaJsonUtils}
 import org.sunbird.telemetry.logger.TelemetryManager
+import redis.clients.jedis.exceptions.JedisException
 
 import scala.collection.JavaConversions._
 import scala.concurrent.{ExecutionContext, Future}
@@ -130,7 +131,14 @@ trait VersioningNode extends IDefinition {
     }
 
     def getCachedNode(identifier: String, ttl: Integer)(implicit oec: OntologyEngineContext, ec: ExecutionContext): Future[Node] = {
-        val nodeStringFuture: Future[String] = RedisCache.getAsync(identifier, nodeCacheAsyncHandler, ttl)
+        val nodeStringFuture: Future[String] = try {
+            RedisCache.getAsync(identifier, nodeCacheAsyncHandler, ttl)
+        } catch {
+            // Redis down or out of connections: read the database instead of failing the request.
+            case e: JedisException =>
+                TelemetryManager.error("VersioningNode: Redis read failed for " + identifier + ", reading from the database", e)
+                Future.successful(null)
+        }
         nodeStringFuture.map(nodeString => {
             if (null != nodeString && !nodeString.asInstanceOf[String].isEmpty) {
                 val nodeMap: util.Map[String, AnyRef] = JsonUtils.deserialize(nodeString.asInstanceOf[String], classOf[java.util.Map[String, AnyRef]])
