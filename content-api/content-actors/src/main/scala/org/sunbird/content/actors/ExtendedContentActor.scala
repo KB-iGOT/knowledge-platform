@@ -1324,7 +1324,9 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
     val identifier = request.getRequest.getOrDefault(ContentConstants.IDENTIFIER, "").asInstanceOf[String]
     val cacheKey = s"${ContentConstants.EXTENDED_READ_CONTENT_CACHE_KEY_PREFIX}$identifier"
     //Check Redis cache for pre-computed enriched data. A Redis error is treated as a miss.
-    val cachedData = try RedisCache.get(cacheKey) catch {
+    // Only the published read is cached: a mode=edit read returns the draft and must never be stored under this key
+    val useCache = isPublishedRead(request)
+    val cachedData = if (!useCache) null else try RedisCache.get(cacheKey) catch {
       case e: Exception =>
         logger.error(s"[extendedRead] Redis read failed for $identifier, reading from the database", e)
         null
@@ -1390,7 +1392,7 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
         try {
           enrichedResponse.getResult.put(EXTENDED_READ_ORG_LIMIT_KEY, orgLimit)
           val serializedResponse = JsonUtils.serialize(enrichedResponse)
-          RedisCache.set(cacheKey, serializedResponse, extendedContentReadCacheTTL)
+          if (useCache) RedisCache.set(cacheKey, serializedResponse, extendedContentReadCacheTTL)
         } catch {
           case e: Exception =>
             logger.error(s"[extendedRead] Cache set failed for $identifier", e)
@@ -1670,7 +1672,8 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
   private def fetchContentRead(assessmentId: String, originalRequest: Request): Future[util.Map[String, AnyRef]] = {
     // Build cache key and check Redis cache
     val cacheKey = s"${ContentConstants.EXTENDED_READ_ASSESSMENT_CACHE_KEY_PREFIX}$assessmentId"
-    val cachedData = RedisCache.get(cacheKey)
+    val useCache = isPublishedRead(originalRequest)
+    val cachedData = if (useCache) RedisCache.get(cacheKey) else null
     if (cachedData != null && cachedData.nonEmpty) {
       try {
         val cachedMap = JsonUtils.deserialize(cachedData, classOf[java.util.Map[String, AnyRef]])
@@ -1691,7 +1694,7 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
       metadata.put(ContentConstants.IDENTIFIER, node.getIdentifier.replace(".img", ""))
       try {
         val serializedData = JsonUtils.serialize(metadata)
-        RedisCache.set(cacheKey, serializedData, extendedContentReadCacheTTL)
+        if (useCache) RedisCache.set(cacheKey, serializedData, extendedContentReadCacheTTL)
       } catch {
         case e: Exception =>
           logger.error(s"[fetchAssessment] Cache set failed for $assessmentId", e)
@@ -1916,7 +1919,8 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
    */
   private def fetchAssessmentRead(assessmentId: String, originalRequest: Request): Future[util.Map[String, AnyRef]] = {
     val cacheKey = s"${ContentConstants.EXTENDED_READ_ASSESSMENT_CACHE_KEY_PREFIX}$assessmentId"
-    val cachedData = RedisCache.get(cacheKey)
+    val useCache = isPublishedRead(originalRequest)
+    val cachedData = if (useCache) RedisCache.get(cacheKey) else null
     if (cachedData != null && cachedData.nonEmpty) {
       try {
         val cachedMap = JsonUtils.deserialize(cachedData, classOf[java.util.Map[String, AnyRef]])
@@ -1937,7 +1941,7 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
       
       try {
         val serializedData = JsonUtils.serialize(metadata)
-        RedisCache.set(cacheKey, serializedData, extendedContentReadCacheTTL)
+        if (useCache) RedisCache.set(cacheKey, serializedData, extendedContentReadCacheTTL)
       } catch {
         case e: Exception =>
           logger.error(s"[fetchAssessmentRead] Cache set failed for $assessmentId", e)
@@ -1951,6 +1955,15 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
         errorMap.put(ContentConstants.ERROR, s"Failed to fetch: ${e.getMessage}")
         errorMap
     }
+  }
+
+  /**
+   * True for the default (published) read. The extended read caches are keyed only by identifier, so a read in
+   * any other mode (e.g. mode=edit, which returns the draft) must neither read from nor write to them.
+   */
+  private def isPublishedRead(request: Request): Boolean = {
+    val mode = Option(request.getRequest.get(ContentConstants.MODE)).map(_.toString).getOrElse("")
+    StringUtils.isBlank(mode) || StringUtils.equalsIgnoreCase(mode, "read")
   }
 
   /**
