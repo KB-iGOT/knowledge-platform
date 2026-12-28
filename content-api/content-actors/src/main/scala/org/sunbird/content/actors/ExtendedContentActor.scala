@@ -1323,38 +1323,45 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
     //Extract identifier and build cache key
     val identifier = request.getRequest.getOrDefault(ContentConstants.IDENTIFIER, "").asInstanceOf[String]
     val cacheKey = s"${ContentConstants.EXTENDED_READ_CONTENT_CACHE_KEY_PREFIX}$identifier"
-    //Check Redis cache for pre-computed enriched data
-    val cachedData = RedisCache.get(cacheKey)
+    val responseSchemaName: String = request.getContext.getOrDefault(ContentConstants.RESPONSE_SCHEMA_NAME, "").asInstanceOf[String]
+    val contentKey = if (responseSchemaName.isEmpty) ContentConstants.CONTENT else responseSchemaName
+    //Check Redis cache. A Redis error is treated as a miss.
+    // Only the published read is cached: a mode=edit read returns the draft and must never be stored under this key
+    val useCache = isPublishedRead(request)
+    val cachedData = if (!useCache) null else try RedisCache.get(cacheKey) catch {
+      case e: Exception =>
+        logger.error(s"[extendedRead] Redis read failed for $identifier, reading from the database", e)
+        null
+    }
     if (cachedData != null && cachedData.nonEmpty) {
       try {
         val cachedResponse = JsonUtils.deserialize(cachedData, classOf[Response])
-        // Initialize params if null (required for BaseController.setResponseEnvelope)
-        if (cachedResponse.getParams == null) {
-          val params = new org.sunbird.common.dto.ResponseParams()
-          params.setStatus(org.sunbird.common.dto.ResponseParams.StatusType.successful.name())
-          cachedResponse.setParams(params)
+        val cachedContent = Option(cachedResponse.getResult.get(contentKey))
+          .collect { case m: util.Map[_, _] => m.asInstanceOf[util.Map[String, AnyRef]] }.orNull
+        // The cache holds the full node, so the access checks run on every hit. An entry without the
+        // full-node mark (written before this change, with only the configured fields) is rebuilt as on a miss.
+        if (null != cachedContent && null != cachedResponse.getResult.remove(EXTENDED_READ_FULL_NODE_KEY)) {
+          checkReadAccess(cachedContent, request)
+          // Initialize params if null (required for BaseController.setResponseEnvelope)
+          if (cachedResponse.getParams == null) {
+            val params = new org.sunbird.common.dto.ResponseParams()
+            params.setStatus(org.sunbird.common.dto.ResponseParams.StatusType.successful.name())
+            cachedResponse.setParams(params)
+          }
+          return Future.successful(toClientResponse(cachedResponse, cachedContent, contentKey))
         }
-        val cachedResponseSchemaName: String = request.getContext.getOrDefault(ContentConstants.RESPONSE_SCHEMA_NAME, "").asInstanceOf[String]
-        val cachedContentKey = if (cachedResponseSchemaName.isEmpty) ContentConstants.CONTENT else cachedResponseSchemaName
-        val cachedCourseCategory = Option(cachedResponse.getResult.get(cachedContentKey))
-          .collect { case m: util.Map[_, _] => m.asInstanceOf[util.Map[String, AnyRef]] }
-          .map(_.getOrDefault(ContentConstants.COURSE_CATEGORY, "").asInstanceOf[String])
-          .getOrElse("")
-        if (StringUtils.equalsIgnoreCase(cachedCourseCategory, ContentConstants.BLENDED_PROGRAM))
-          enrichBatchStats(cachedResponse, cachedContentKey)
-        return Future.successful(cachedResponse)
       } catch {
+        case e: ClientException => return Future.failed(e)
         case e: Exception =>
           logger.warn(s"[extendedRead] Cache deserialization failed for $identifier", e)
       }
     }
-    request.getRequest.put(ContentConstants.FIELDS, contentEnrichmentFields)
-    //Cache miss - perform standard content read
-    read(request).flatMap { response =>
-      //Extract content metadata from response
-      val responseSchemaName: String = request.getContext.getOrDefault(ContentConstants.RESPONSE_SCHEMA_NAME, "").asInstanceOf[String]
-      val contentKey = if (responseSchemaName.isEmpty) ContentConstants.CONTENT else responseSchemaName
-      val contentMetadata = response.getResult.get(contentKey).asInstanceOf[util.Map[String, AnyRef]]
+    //Cache miss - read the full node from the database
+    readFullNode(request).flatMap { contentMetadata =>
+      // Checked before the enrichment, so a refused read costs no further reads. It is not cached.
+      checkReadAccess(contentMetadata, request)
+      val response: Response = ResponseHandler.OK
+      response.put(contentKey, contentMetadata)
       //Get course category and check if enrichment is needed
       val courseCategory = contentMetadata.getOrDefault(ContentConstants.COURSE_CATEGORY, "").asInstanceOf[String]
       //Check if this course category should have children enrichment
@@ -1367,18 +1374,19 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
         logger.info(s"[extendedRead] Skipping children enrichment for category: $courseCategory, identifier: $identifier")
         Future.successful(response)
       }
-      //Cache the enriched response
+      //Cache the enriched full response, then trim it for the caller
       enrichmentFuture.map { enrichedResponse =>
         try {
+          enrichedResponse.getResult.put(EXTENDED_READ_FULL_NODE_KEY, java.lang.Boolean.TRUE)
           val serializedResponse = JsonUtils.serialize(enrichedResponse)
-          RedisCache.set(cacheKey, serializedResponse, extendedContentReadCacheTTL)
+          if (useCache) RedisCache.set(cacheKey, serializedResponse, extendedContentReadCacheTTL)
         } catch {
           case e: Exception =>
             logger.error(s"[extendedRead] Cache set failed for $identifier", e)
+        } finally {
+          enrichedResponse.getResult.remove(EXTENDED_READ_FULL_NODE_KEY)
         }
-        if (StringUtils.equalsIgnoreCase(courseCategory, ContentConstants.BLENDED_PROGRAM))
-          enrichBatchStats(enrichedResponse, contentKey)
-        enrichedResponse
+        toClientResponse(enrichedResponse, contentMetadata, contentKey)
       }
     }.recover {
       case e: ClientException =>
@@ -1391,6 +1399,62 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
         logger.error(s"[extendedRead] Final recover for identifier=$identifier", e)
         throw e
     }
+  }
+
+  private val SECURE_SETTINGS = "secureSettings"
+  // Internal: marks a cached entry that holds the full node. Stored in the cache only, never returned.
+  private val EXTENDED_READ_FULL_NODE_KEY = "_fullNode"
+
+  /**
+   * Reads the node with no field filter, so the cached copy always has visibility and secureSettings for
+   * the access checks. The configured list is still passed to the read so that fields kept outside Neo4j
+   * are fetched.
+   */
+  private def readFullNode(request: Request): Future[util.Map[String, AnyRef]] = {
+    request.getRequest.put(ContentConstants.FIELDS, contentEnrichmentFields)
+    DataNode.read(request).map { node =>
+      val metadata: util.Map[String, AnyRef] = NodeUtil.serialize(node, new util.ArrayList[String](),
+        node.getObjectType.toLowerCase.replace("image", ""), request.getContext.get("version").asInstanceOf[String])
+      metadata.put("identifier", node.getIdentifier.replace(".img", ""))
+      metadata.get(SECURE_SETTINGS) match {
+        case s: String if StringUtils.isNotBlank(s) => metadata.put(SECURE_SETTINGS, JsonUtils.deserialize(s, classOf[java.util.Map[String, AnyRef]]))
+        case _ =>
+      }
+      metadata
+    }
+  }
+
+  /** The same checks as read(): private content is refused, and org-limited content is read only by users of those orgs. */
+  private def checkReadAccess(metadata: util.Map[String, AnyRef], request: Request): Unit = {
+    if (StringUtils.equalsIgnoreCase(metadata.get("visibility").asInstanceOf[String], "Private"))
+      throw new ClientException("ERR_ACCESS_DENIED", "content visibility is private, hence access denied")
+    val orgs: util.List[String] = metadata.get(SECURE_SETTINGS) match {
+      case m: util.Map[_, _] => m.asInstanceOf[util.Map[String, AnyRef]].get("organisation") match {
+        case l: util.List[_] => l.asInstanceOf[util.List[String]]
+        case _ => new util.ArrayList[String]
+      }
+      case _ => new util.ArrayList[String]
+    }
+    if (CollectionUtils.isNotEmpty(orgs) && !orgs.contains(request.getRequest.getOrDefault("x-user-channel-id", "").asInstanceOf[String]))
+      throw new ClientException("ERR_ACCESS_DENIED", "User is not allowed to read this content.")
+  }
+
+  /**
+   * Trims the full node to what extended read returns: the configured fields, identifier and languageCode,
+   * and what the enrichment added. Adds live batch counts for a blended program.
+   */
+  private def toClientResponse(response: Response, content: util.Map[String, AnyRef], contentKey: String): Response = {
+    val courseCategory = content.getOrDefault(ContentConstants.COURSE_CATEGORY, "").asInstanceOf[String]
+    val keep = new util.HashSet[String](contentEnrichmentFields)
+    keep.add("identifier")
+    keep.add("languageCode")
+    keep.add(ContentConstants.PRELIMINARY_ASSESSMENT_DETAIL)
+    if (enrichChildrenCategories.exists(c => StringUtils.equalsIgnoreCase(c, courseCategory)))
+      keep.add(ContentConstants.CHILDREN)
+    content.keySet.retainAll(keep)
+    if (StringUtils.equalsIgnoreCase(courseCategory, ContentConstants.BLENDED_PROGRAM))
+      enrichBatchStats(response, contentKey)
+    response
   }
 
   /**
@@ -1623,7 +1687,8 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
   private def fetchContentRead(assessmentId: String, originalRequest: Request): Future[util.Map[String, AnyRef]] = {
     // Build cache key and check Redis cache
     val cacheKey = s"${ContentConstants.EXTENDED_READ_ASSESSMENT_CACHE_KEY_PREFIX}$assessmentId"
-    val cachedData = RedisCache.get(cacheKey)
+    val useCache = isPublishedRead(originalRequest)
+    val cachedData = if (useCache) RedisCache.get(cacheKey) else null
     if (cachedData != null && cachedData.nonEmpty) {
       try {
         val cachedMap = JsonUtils.deserialize(cachedData, classOf[java.util.Map[String, AnyRef]])
@@ -1644,7 +1709,7 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
       metadata.put(ContentConstants.IDENTIFIER, node.getIdentifier.replace(".img", ""))
       try {
         val serializedData = JsonUtils.serialize(metadata)
-        RedisCache.set(cacheKey, serializedData, extendedContentReadCacheTTL)
+        if (useCache) RedisCache.set(cacheKey, serializedData, extendedContentReadCacheTTL)
       } catch {
         case e: Exception =>
           logger.error(s"[fetchAssessment] Cache set failed for $assessmentId", e)
@@ -1869,7 +1934,8 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
    */
   private def fetchAssessmentRead(assessmentId: String, originalRequest: Request): Future[util.Map[String, AnyRef]] = {
     val cacheKey = s"${ContentConstants.EXTENDED_READ_ASSESSMENT_CACHE_KEY_PREFIX}$assessmentId"
-    val cachedData = RedisCache.get(cacheKey)
+    val useCache = isPublishedRead(originalRequest)
+    val cachedData = if (useCache) RedisCache.get(cacheKey) else null
     if (cachedData != null && cachedData.nonEmpty) {
       try {
         val cachedMap = JsonUtils.deserialize(cachedData, classOf[java.util.Map[String, AnyRef]])
@@ -1890,7 +1956,7 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
       
       try {
         val serializedData = JsonUtils.serialize(metadata)
-        RedisCache.set(cacheKey, serializedData, extendedContentReadCacheTTL)
+        if (useCache) RedisCache.set(cacheKey, serializedData, extendedContentReadCacheTTL)
       } catch {
         case e: Exception =>
           logger.error(s"[fetchAssessmentRead] Cache set failed for $assessmentId", e)
@@ -1904,6 +1970,15 @@ class ExtendedContentActor @Inject() (implicit oec: OntologyEngineContext, ss: S
         errorMap.put(ContentConstants.ERROR, s"Failed to fetch: ${e.getMessage}")
         errorMap
     }
+  }
+
+  /**
+   * True for the default (published) read. The extended read caches are keyed only by identifier, so a read in
+   * any other mode (e.g. mode=edit, which returns the draft) must neither read from nor write to them.
+   */
+  private def isPublishedRead(request: Request): Boolean = {
+    val mode = Option(request.getRequest.get(ContentConstants.MODE)).map(_.toString).getOrElse("")
+    StringUtils.isBlank(mode) || StringUtils.equalsIgnoreCase(mode, "read")
   }
 
   /**
