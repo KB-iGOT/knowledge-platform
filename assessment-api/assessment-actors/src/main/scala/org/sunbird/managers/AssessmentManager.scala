@@ -27,6 +27,7 @@ object AssessmentManager {
 		val visibility: String = request.getRequest.getOrDefault("visibility", "").asInstanceOf[String]
 		if (StringUtils.isNotBlank(visibility) && StringUtils.equalsIgnoreCase(visibility, "Parent"))
 			throw new ClientException(errCode, "Visibility cannot be Parent!")
+		validateAiEvaluationParameters(request)
 		DataNode.create(request).map(node => {
 			val response = ResponseHandler.OK
 			response.putAll(Map("identifier" -> node.getIdentifier, "versionKey" -> node.getMetadata.get("versionKey")).asJava)
@@ -66,6 +67,7 @@ object AssessmentManager {
 	}
 
 	def updateNode(request: Request)(implicit oec: OntologyEngineContext, ec: ExecutionContext): Future[Response] = {
+		validateAiEvaluationParameters(request)
 		DataNode.update(request).map(node => {
 			ResponseHandler.OK.putAll(Map("identifier" -> node.getIdentifier.replace(".img", ""), "versionKey" -> node.getMetadata.get("versionKey")).asJava)
 		})
@@ -239,5 +241,24 @@ object AssessmentManager {
 				put("metadata", eventMetadata.asJava)
 			}}
 		(actor, context, objData, eData)
+	}
+
+	/**
+	 * Optional field. If "aiEvaluationParameters" is absent or empty, no-op - existing
+	 * create/update flows for QuestionSet, Question and Content are unaffected.
+	 * When present, only checks what JSON Schema cannot express: that weightage sums to 100.
+	 * Per-item shape (criterion/weightage required, additionalProperties false, etc.) is
+	 * already enforced by the existing schema-driven validation in DataNode.create/update.
+	 */
+	def validateAiEvaluationParameters(request: Request): Unit = {
+		val aiEvaluationParameters = request.getRequest.get("aiEvaluationParameters")
+		if (aiEvaluationParameters != null) {
+			val params = aiEvaluationParameters.asInstanceOf[java.util.List[java.util.Map[String, AnyRef]]].asScala
+			if (params.nonEmpty) {
+				val totalWeightage = params.map(param => param.getOrDefault("weightage", java.lang.Double.valueOf(0)).asInstanceOf[Number].doubleValue()).sum
+				if (totalWeightage != 100)
+					throw new ClientException("ERR_INVALID_AI_EVALUATION_WEIGHTAGE", s"Sum of aiEvaluationParameters weightage must equal 100, found $totalWeightage")
+			}
+		}
 	}
 }
