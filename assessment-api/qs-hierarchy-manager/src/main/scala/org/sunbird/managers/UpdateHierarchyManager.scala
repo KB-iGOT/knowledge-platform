@@ -239,6 +239,7 @@ object UpdateHierarchyManager {
         metadata.put(HierarchyConstants.LAST_STATUS_CHANGED_ON, DateUtils.formatCurrentDate)
         val rootNode = getTempNode(nodeList, request.getContext.get(HierarchyConstants.ROOT_ID).asInstanceOf[String])
         metadata.put(HierarchyConstants.CHANNEL, rootNode.getMetadata.get(HierarchyConstants.CHANNEL))
+        validateQuestionAiEvaluation(objectType, metadata, rootNode)
         val createRequest: Request = new Request(request)
         createRequest.setRequest(metadata)
         if (neo4jCreateTypes.contains(objectType)) {
@@ -267,6 +268,8 @@ object UpdateHierarchyManager {
             throw new ResourceNotFoundException("ERR_UPDATE_QS_HIERARCHY", s"No node found with id: $nodeId")
         else {
             val objectType = metadata.getOrDefault("objectType", "").asInstanceOf[String]
+            val rootNode = getTempNode(nodeList, request.getContext.get(HierarchyConstants.ROOT_ID).asInstanceOf[String])
+            validateQuestionAiEvaluation(objectType, metadata, rootNode)
             metadata.put(HierarchyConstants.IDENTIFIER, tempNode.getIdentifier)
             val createRequest: Request = new Request(request)
             createRequest.setRequest(metadata)
@@ -558,5 +561,32 @@ object UpdateHierarchyManager {
         node.getMetadata.put(HierarchyConstants.BRANCHING_LOGIC, updatedBranchingLogic.asJava)
         node
     }
+
+    /**
+     * Only applies when objectType is "Question". No-op unless qType is "OTQ" or
+     * isRationaleMandatory is true - existing question create/update flows are unaffected.
+     * When triggered: the parent questionset must already have aiEvaluationParameters
+     * configured, and the question's own editorState.questionRationale must be present.
+     */
+    private def validateQuestionAiEvaluation(objectType: String, metadata: java.util.Map[String, AnyRef], rootNode: Node): Unit = {
+        if (StringUtils.equalsIgnoreCase(objectType, "Question")) {
+            val qType = metadata.getOrDefault("qType", "").asInstanceOf[String]
+            val isRationaleMandatory = metadata.get("isRationaleMandatory")
+            val aiEvaluationRequired = StringUtils.equalsIgnoreCase(qType, "OTQ") ||
+              (null != isRationaleMandatory && isRationaleMandatory.asInstanceOf[Boolean])
+            if (aiEvaluationRequired) {
+                val aiEvaluationParameters = if (null != rootNode) rootNode.getMetadata.get("aiEvaluationParameters") else null
+                val paramsMissing = null == aiEvaluationParameters || aiEvaluationParameters.asInstanceOf[java.util.List[AnyRef]].isEmpty
+                if (paramsMissing)
+                    throw new ClientException("ERR_AI_EVALUATION_PARAMETERS_MISSING", "Assessment must have aiEvaluationParameters configured before adding or updating an AI-evaluated question")
+
+                val editorState = metadata.getOrDefault("editorState", new java.util.HashMap()).asInstanceOf[java.util.Map[String, AnyRef]]
+                val questionRationale = if (null != editorState) editorState.get("questionRationale") else null
+                if (null == questionRationale || StringUtils.isBlank(questionRationale.toString))
+                    throw new ClientException("ERR_QUESTION_RATIONALE_MISSING", "editorState.questionRationale is mandatory when qType is OTQ or isRationaleMandatory is true")
+            }
+        }
+    }
+
 
 }
